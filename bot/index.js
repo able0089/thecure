@@ -182,19 +182,38 @@ async function fireDaycareAdd() {
 }
 
 /**
- * Attempt to click the first button on a Poketwo confirmation message.
+ * Click the "Yes" button on a Poketwo daycare confirmation message.
+ * Poketwo shows: [Yes] [Yes (buy XP blocker)] [No]
+ * We want exactly the plain "Yes" button.
  */
 async function clickDaycareConfirm(message) {
   try {
-    const row    = message.components[0];
-    const button = row?.components?.[0];
-    if (!button) {
-      log("DAYCARE", "No button found on confirmation message");
+    // Find the plain "Yes" button — prefer exact label match, fall back to first enabled button
+    let target = null;
+    for (const row of message.components) {
+      for (const comp of row.components) {
+        if (comp.type !== "BUTTON" || comp.disabled) continue;
+        const label = (comp.label || "").trim().toLowerCase();
+        if (label === "yes") { target = comp; break; }
+      }
+      if (target) break;
+    }
+    // Fallback: first non-disabled button
+    if (!target) {
+      for (const row of message.components) {
+        target = row.components?.find(c => c.type === "BUTTON" && !c.disabled);
+        if (target) break;
+      }
+    }
+
+    if (!target?.customId) {
+      log("DAYCARE", "No clickable button found on confirmation message");
       return;
     }
+
     await sleep(randomInt(600, 1400));
-    await button.click();
-    log("DAYCARE", `Clicked confirm button in #${message.channel.name}`);
+    await message.clickButton(target.customId);
+    log("DAYCARE", `Clicked "${target.label}" (${target.customId}) in #${message.channel.name}`);
   } catch (err) {
     log("DAYCARE", `Failed to click confirm button: ${err.message}`);
   }
@@ -340,6 +359,14 @@ client.on("messageCreate", async (message) => {
       const ids = rawContent.replace(/^!female\s*/, "").trim().split(/\s+/).filter(s => /^\d+$/.test(s));
       daycare.femaleIds = ids;
       log("DAYCARE", `Female queue set: [${ids.join(", ")}] (${ids.length} IDs)`);
+      return;
+    }
+    if (rawContent === "!clearid") {
+      const mCount = daycare.maleIds.length;
+      const fCount = daycare.femaleIds.length;
+      daycare.maleIds   = [];
+      daycare.femaleIds = [];
+      log("DAYCARE", `All IDs cleared (removed ${mCount} male, ${fCount} female)`);
       return;
     }
 
