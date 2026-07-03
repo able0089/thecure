@@ -101353,6 +101353,8 @@ var MIN_INTER_CATCH_DELAY_MS = 800;
 var MAX_INTER_CATCH_DELAY_MS = 1800;
 var CHANNEL_LOCK_DURATION_MS = 8e3;
 var WRONG_NAME_WINDOW_MS = 25e3;
+var EGG_COLLECT_WINDOW_MS = 2500;
+var DAYCARE_CONFIRM_WINDOW_MS = 2e4;
 var IGNORE_POKEMON = /* @__PURE__ */ new Set([
   "absol"
 ]);
@@ -101361,6 +101363,20 @@ var lockedChannels = /* @__PURE__ */ new Set();
 var recentCatches = /* @__PURE__ */ new Map();
 var isPaused = false;
 var isProcessing = false;
+var daycare = {
+  maleIds: [],
+  // queue of male   Pokémon IDs (strings), set via !male
+  femaleIds: [],
+  // queue of female Pokémon IDs (strings), set via !female
+  eggCount: 0,
+  // eggs detected in the current collection window
+  eggTimer: null,
+  // debounce timer before firing dc a
+  eggChannel: null,
+  // channel object where egg(s) were detected
+  // Timestamp until which we auto-click any Poketwo button (for dc a confirms).
+  confirmDeadline: 0
+};
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -101373,6 +101389,69 @@ function randomDelay(min, max) {
 function log(tag, msg) {
   const ts = (/* @__PURE__ */ new Date()).toISOString();
   console.log(`[${ts}] [${tag}] ${msg}`);
+}
+function isEggProducedMessage(content) {
+  const lower = content.toLowerCase();
+  return lower.includes("egg") && lower.includes("produced") || lower.includes("egg") && lower.includes("laid");
+}
+function isDaycareConfirmation(message) {
+  if (!message.components || message.components.length === 0) return false;
+  const lower = (message.content || "").toLowerCase();
+  return lower.includes("daycare") || lower.includes("add your") || lower.includes("do you want");
+}
+async function fireDaycareAdd() {
+  const eggs = Math.min(daycare.eggCount, 2);
+  const channel = daycare.eggChannel;
+  daycare.eggCount = 0;
+  daycare.eggTimer = null;
+  daycare.eggChannel = null;
+  if (!channel) {
+    log("DAYCARE", "No channel recorded for egg event \u2014 skipping");
+    return;
+  }
+  if (daycare.maleIds.length === 0 || daycare.femaleIds.length === 0) {
+    log("DAYCARE", `Egg(s) detected (\xD7${eggs}) but ID queue is empty \u2014 use !male / !female to set IDs`);
+    return;
+  }
+  const ids = [];
+  let pairsToAdd = 0;
+  for (let i = 0; i < eggs; i++) {
+    if (daycare.maleIds.length === 0 || daycare.femaleIds.length === 0) break;
+    const m = daycare.maleIds.shift();
+    const f = daycare.femaleIds.shift();
+    ids.push(m, f);
+    pairsToAdd++;
+  }
+  if (pairsToAdd === 0) {
+    log("DAYCARE", "Not enough IDs for any pair \u2014 skipping");
+    return;
+  }
+  log("DAYCARE", `${pairsToAdd} egg(s) detected \u2014 adding pair(s): ${ids.join(" ")} (${daycare.maleIds.length} male / ${daycare.femaleIds.length} female remaining)`);
+  isPaused = true;
+  await sleep(randomInt(800, 1500));
+  await channel.send(`<@${POKETWO_BOT_ID}> inc p all -y`);
+  log("DAYCARE", "Incense paused");
+  await sleep(2e3);
+  const cmd = `<@${POKETWO_BOT_ID}> dc a ${ids.join(" ")}`;
+  await channel.send(cmd);
+  log("DAYCARE", `Sent: ${cmd}`);
+  daycare.confirmDeadline = Date.now() + DAYCARE_CONFIRM_WINDOW_MS;
+  log("DAYCARE", `Waiting up to ${DAYCARE_CONFIRM_WINDOW_MS / 1e3}s for ${pairsToAdd * 2} confirm button(s)`);
+}
+async function clickDaycareConfirm(message) {
+  try {
+    const row = message.components[0];
+    const button = row?.components?.[0];
+    if (!button) {
+      log("DAYCARE", "No button found on confirmation message");
+      return;
+    }
+    await sleep(randomInt(600, 1400));
+    await button.click();
+    log("DAYCARE", `Clicked confirm button in #${message.channel.name}`);
+  } catch (err) {
+    log("DAYCARE", `Failed to click confirm button: ${err.message}`);
+  }
 }
 async function processQueue() {
   if (isProcessing || catchQueue.length === 0) return;
@@ -101398,7 +101477,7 @@ async function processQueue() {
         if (prev) clearTimeout(prev.timer);
         const timer = setTimeout(() => recentCatches.delete(channelId), WRONG_NAME_WINDOW_MS);
         recentCatches.set(channelId, { originalName: pokemonName, sentMsg, timer });
-        log("TRACK", `Tracking wrong-name fallback for ${pokemonName} \u2192 ${catchName} (${WRONG_NAME_WINDOW_MS / 1e3}s window)`);
+        log("TRACK", `Tracking wrong-name fallback for ${pokemonName} \u2192 ${catchName}`);
       }
     } catch (err) {
       log("ERROR", `Failed to catch ${pokemonName}: ${err.message}`);
@@ -101453,11 +101532,24 @@ client.on("ready", () => {
   if (!CATEGORY_ID) {
     console.warn("\n\u26A0\uFE0F  WARNING: CATEGORY_ID is not set. Bot will NOT catch until you set it.\n");
   }
+  log("READY", "Daycare queues empty \u2014 use !male / !female to set IDs");
 });
 client.on("messageCreate", async (message) => {
   try {
     if (!message.guild || message.guild.id !== TARGET_SERVER_ID) return;
     const rawContent = message.content || "";
+    if (rawContent.startsWith("!male ") || rawContent === "!male") {
+      const ids = rawContent.replace(/^!male\s*/, "").trim().split(/\s+/).filter((s) => /^\d+$/.test(s));
+      daycare.maleIds = ids;
+      log("DAYCARE", `Male queue set: [${ids.join(", ")}] (${ids.length} IDs)`);
+      return;
+    }
+    if (rawContent.startsWith("!female ") || rawContent === "!female") {
+      const ids = rawContent.replace(/^!female\s*/, "").trim().split(/\s+/).filter((s) => /^\d+$/.test(s));
+      daycare.femaleIds = ids;
+      log("DAYCARE", `Female queue set: [${ids.join(", ")}] (${ids.length} IDs)`);
+      return;
+    }
     if (rawContent.includes(`<@${POKETWO_BOT_ID}> inc r all -y`)) {
       if (isPaused) {
         isPaused = false;
@@ -101469,6 +101561,27 @@ client.on("messageCreate", async (message) => {
     if (message.author.id === POKETWO_BOT_ID) {
       const content = rawContent;
       const lower = content.toLowerCase();
+      if (isDaycareConfirmation(message) && Date.now() < daycare.confirmDeadline) {
+        await clickDaycareConfirm(message);
+        const remaining = daycare.confirmDeadline - Date.now();
+        if (remaining < DAYCARE_CONFIRM_WINDOW_MS - 1e3) {
+          setTimeout(async () => {
+            if (Date.now() >= daycare.confirmDeadline) {
+              await message.channel.send(`<@${POKETWO_BOT_ID}> inc r all -y`);
+              log("DAYCARE", "All confirmations done \u2014 sent inc r all -y");
+            }
+          }, DAYCARE_CONFIRM_WINDOW_MS - remaining + 1500);
+        }
+        return;
+      }
+      if (isEggProducedMessage(lower)) {
+        daycare.eggCount++;
+        log("DAYCARE", `Egg produced detected (count=${daycare.eggCount}) in #${message.channel.name}`);
+        if (!daycare.eggChannel) daycare.eggChannel = message.channel;
+        if (daycare.eggTimer) clearTimeout(daycare.eggTimer);
+        daycare.eggTimer = setTimeout(fireDaycareAdd, EGG_COLLECT_WINDOW_MS);
+        return;
+      }
       if (isVerificationMessage(message)) {
         if (!isPaused) {
           log("VERIFY", "Verification detected \u2014 sending inc p all -y and pausing bot");
@@ -101488,26 +101601,20 @@ client.on("messageCreate", async (message) => {
           const { originalName, sentMsg, timer } = tracked;
           clearTimeout(timer);
           recentCatches.delete(channelId2);
-          log("WRONG", `Wrong name in #${message.channel.name} \u2014 editing to original: ${originalName}`);
+          log("WRONG", `Wrong name in #${message.channel.name} \u2014 editing to: ${originalName}`);
           await sleep(randomInt(600, 1500));
           await sentMsg.edit(`<@${POKETWO_BOT_ID}> c ${originalName}`);
-          log("RETRY", `Edited catch message to: ${originalName} in #${message.channel.name}`);
+          log("RETRY", `Edited catch message to: ${originalName}`);
         } else {
-          log("WRONG", `Wrong name detected in #${message.channel.name} but no tracked catch to retry`);
+          log("WRONG", `Wrong name in #${message.channel.name} but no tracked catch`);
         }
-        return;
-      }
-      if (lower.includes("completed all your quests")) {
-        log("QUEST", "All quests completed \u2014 responding with ev o 3");
-        await sleep(randomInt(1500, 4e3));
-        await message.channel.send(`<@${POKETWO_BOT_ID}> ev o 3`);
         return;
       }
       return;
     }
     if (!message.author.bot) return;
     if (isPaused) {
-      log("PAUSED", `Spawn ignored (bot paused) \u2014 channel #${message.channel.name}`);
+      log("PAUSED", `Spawn ignored (bot paused) in #${message.channel.name}`);
       return;
     }
     const pokemonName = extractPokemonName(message);
