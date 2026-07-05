@@ -6,11 +6,16 @@
  *   DISCORD_TOKEN  — your Discord account token
  *   CATEGORY_ID    — the category ID to watch for spawns
  *
- * Hardcoded server: 1437578148236754947
+ * Target server  : 1437578148236754947  (spawn catching + daycare)
+ * Command server : 1396908311022145546  (management commands only)
  *
- * Daycare commands (type in any channel in the server):
- *   !male  <id1> <id2> ...   — set the male   Pokémon ID queue
- *   !female <id1> <id2> ...  — set the female  Pokémon ID queue
+ * Commands (work in BOTH servers):
+ *   !male  <id1> <id2> ...  — set male   ID queue
+ *   !female <id1> <id2> ... — set female ID queue
+ *   !clearid                — wipe both queues
+ *   !queue                  — show next queued IDs
+ *   !add 1                  — manually trigger 1-pair daycare add
+ *   !add 2                  — manually trigger 2-pair daycare add
  */
 
 const { Client } = require("discord.js-selfbot-v13");
@@ -18,151 +23,121 @@ const { resolveCatchName } = require("./aliases");
 
 // ─── Config ──────────────────────────────────────────────────────────────────
 
-const TOKEN      = process.env.DISCORD_TOKEN;
+const TOKEN       = process.env.DISCORD_TOKEN;
 const CATEGORY_ID = process.env.CATEGORY_ID;
 
-const TARGET_SERVER_ID = "1437578148236754947";
-const POKETWO_BOT_ID   = "716390085896962058";
+const TARGET_SERVER_ID  = "1437578148236754947";
+const COMMAND_SERVER_ID = "1396908311022145546";
+const POKETWO_BOT_ID    = "716390085896962058";
 
-// Delay before the FIRST catch in a batch (ms).
-const MIN_CATCH_DELAY_MS = 1500;
-const MAX_CATCH_DELAY_MS = 3500;
-
-// Delay between consecutive queued catches (ms).
-// All 6 channels spawn simultaneously every 20s → must catch all 6 within window.
+const MIN_CATCH_DELAY_MS      = 1500;
+const MAX_CATCH_DELAY_MS      = 3500;
 const MIN_INTER_CATCH_DELAY_MS = 800;
 const MAX_INTER_CATCH_DELAY_MS = 1800;
-
-// How long to lock a channel after catching (ms).
 const CHANNEL_LOCK_DURATION_MS = 8000;
+const WRONG_NAME_WINDOW_MS     = 25000;
+const EGG_COLLECT_WINDOW_MS    = 2500;
+// Safety net: if not all confirms arrive in time, resume anyway
+const DAYCARE_CONFIRM_TIMEOUT_MS = 20000;
 
-// How long to remember a sent catch message for wrong-name fallback (ms).
-const WRONG_NAME_WINDOW_MS = 25000;
-
-// How long to collect egg-produced messages before acting (ms).
-// Both pairs can fire within this window, giving us an accurate egg count.
-const EGG_COLLECT_WINDOW_MS = 2500;
-
-// How long after sending dc a to auto-click Poketwo confirmation buttons (ms).
-// Poketwo sends one confirm button per Pokémon added (2 per pair).
-const DAYCARE_CONFIRM_WINDOW_MS = 20000;
-
-// Pokemon names (lowercase) to silently ignore — never catch these.
-const IGNORE_POKEMON = new Set([
-  "absol",
-]);
+const IGNORE_POKEMON = new Set(["absol"]);
 
 // ─── State ────────────────────────────────────────────────────────────────────
 
-const catchQueue     = [];         // { channel, pokemonName, channelId }
-const lockedChannels = new Set();  // channels locked after a catch
+const catchQueue     = [];
+const lockedChannels = new Set();
+const recentCatches  = new Map(); // channelId → { originalName, sentMsg, timer }
 
-// Tracks the most recent catch attempt per channel for wrong-name retry.
-// Map<channelId, { originalName, sentMsg, timer }>
-const recentCatches = new Map();
-
-// When true, no new catches are queued (verification or daycare in progress).
-let isPaused = false;
-
+let isPaused     = false;
 let isProcessing = false;
 
 // ─── Daycare state ────────────────────────────────────────────────────────────
 
 const daycare = {
-  maleIds:   [],   // queue of male   Pokémon IDs (strings), set via !male
-  femaleIds: [],   // queue of female Pokémon IDs (strings), set via !female
+  maleIds:   [],
+  femaleIds: [],
 
-  eggCount:    0,    // eggs detected in the current collection window
-  eggTimer:    null, // debounce timer before firing dc a
-  eggChannel:  null, // channel object where egg(s) were detected
+  // Egg collection window
+  eggCount:   0,
+  eggTimer:   null,
+  eggChannel: null,   // channel where egg(s) were detected → used for dc a commands
 
-  // Timestamp until which we auto-click any Poketwo button (for dc a confirms).
-  confirmDeadline: 0,
+  // Most recently seen category channel (fallback for !add from command server)
+  activeChannel: null,
+
+  // Confirmation tracking — count clicks, send inc r all -y when done
+  confirmExpected: 0,   // how many Yes buttons we expect (pairsAdded × 2)
+  confirmCount:    0,   // how many Yes buttons we have clicked so far
+  confirmChannel:  null, // channel to send inc r all -y when done
+  confirmTimer:    null, // safety-net timeout
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function randomInt(min, max) {
-  return Math.floor(Math.random() * (max - min + 1)) + min;
-}
-
-function randomDelay(min, max) {
-  return sleep(randomInt(min, max));
-}
+function sleep(ms)          { return new Promise(r => setTimeout(r, ms)); }
+function randomInt(min, max){ return Math.floor(Math.random() * (max - min + 1)) + min; }
+function randomDelay(a, b)  { return sleep(randomInt(a, b)); }
 
 function log(tag, msg) {
-  const ts = new Date().toISOString();
-  console.log(`[${ts}] [${tag}] ${msg}`);
+  console.log(`[${new Date().toISOString()}] [${tag}] ${msg}`);
 }
 
 // ─── Daycare helpers ──────────────────────────────────────────────────────────
 
-/**
- * Returns true if the Poketwo message indicates a daycare egg was produced.
- */
 function isEggProducedMessage(content) {
-  const lower = content.toLowerCase();
-  return (lower.includes("egg") && lower.includes("produced")) ||
-         (lower.includes("egg") && lower.includes("laid"));
+  const l = content.toLowerCase();
+  return (l.includes("egg") && l.includes("produced")) ||
+         (l.includes("egg") && l.includes("laid"));
 }
 
-/**
- * Returns true if the Poketwo message is a daycare add confirmation (has buttons).
- */
 function isDaycareConfirmation(message) {
-  if (!message.components || message.components.length === 0) return false;
-  const lower = (message.content || "").toLowerCase();
-  // Poketwo's dc add confirmation asks "Do you want to add your Pokémon..."
-  return lower.includes("daycare") || lower.includes("add your") || lower.includes("do you want");
+  if (!message.components?.length) return false;
+  const l = (message.content || "").toLowerCase();
+  return l.includes("daycare") || l.includes("add your") || l.includes("do you want");
 }
 
 /**
- * Fires the daycare add command after the egg collection window closes.
- * Handles 1 or 2 pairs depending on how many eggs were detected.
+ * Send inc r all -y and reset confirmation state.
+ * Called either when all confirms are clicked or the safety timeout fires.
  */
-async function fireDaycareAdd() {
-  const eggs    = Math.min(daycare.eggCount, 2);
-  const channel = daycare.eggChannel;
+async function finishDaycareAdd(reason) {
+  if (!daycare.confirmChannel) return;
+  if (daycare.confirmTimer) { clearTimeout(daycare.confirmTimer); daycare.confirmTimer = null; }
 
-  // Reset egg state immediately so new eggs aren't double-counted
-  daycare.eggCount   = 0;
-  daycare.eggTimer   = null;
-  daycare.eggChannel = null;
+  const ch = daycare.confirmChannel;
+  daycare.confirmExpected = 0;
+  daycare.confirmCount    = 0;
+  daycare.confirmChannel  = null;
 
-  if (!channel) {
-    log("DAYCARE", "No channel recorded for egg event — skipping");
-    return;
-  }
+  await sleep(randomInt(800, 1500));
+  await ch.send(`<@${POKETWO_BOT_ID}> inc r all -y`);
+  log("DAYCARE", `Incense resumed (${reason})`);
+}
 
+/**
+ * Core daycare add — pauses incense, sends dc a, sets up confirm tracking.
+ * pairsCount: 1 or 2
+ * channel: where to send the commands
+ */
+async function executeDaycareAdd(pairsCount, channel) {
   if (daycare.maleIds.length === 0 || daycare.femaleIds.length === 0) {
-    log("DAYCARE", `Egg(s) detected (×${eggs}) but ID queue is empty — use !male / !female to set IDs`);
+    log("DAYCARE", `Cannot add ${pairsCount} pair(s) — ID queue empty. Use !male / !female first.`);
     return;
   }
 
-  // Take up to `eggs` pairs from the front of each queue
   const ids = [];
-  let pairsToAdd = 0;
-  for (let i = 0; i < eggs; i++) {
-    if (daycare.maleIds.length === 0 || daycare.femaleIds.length === 0) break;
-    const m = daycare.maleIds.shift();
-    const f = daycare.femaleIds.shift();
-    ids.push(m, f);
-    pairsToAdd++;
+  let pairs = 0;
+  for (let i = 0; i < pairsCount; i++) {
+    if (!daycare.maleIds.length || !daycare.femaleIds.length) break;
+    ids.push(daycare.maleIds.shift(), daycare.femaleIds.shift());
+    pairs++;
   }
+  if (pairs === 0) { log("DAYCARE", "Not enough IDs for any pair"); return; }
 
-  if (pairsToAdd === 0) {
-    log("DAYCARE", "Not enough IDs for any pair — skipping");
-    return;
-  }
+  log("DAYCARE", `Adding ${pairs} pair(s): [${ids.join(" ")}] — ` +
+    `${daycare.maleIds.length} male / ${daycare.femaleIds.length} female remaining`);
 
-  log("DAYCARE", `${pairsToAdd} egg(s) detected — adding pair(s): ${ids.join(" ")} ` +
-    `(${daycare.maleIds.length} male / ${daycare.femaleIds.length} female remaining)`);
-
-  // Pause incense before touching daycare
+  // Pause incense + catching
   isPaused = true;
   await sleep(randomInt(800, 1500));
   await channel.send(`<@${POKETWO_BOT_ID}> inc p all -y`);
@@ -170,285 +145,289 @@ async function fireDaycareAdd() {
 
   await sleep(2000);
 
-  // Send the daycare add command
+  // Send daycare add
   const cmd = `<@${POKETWO_BOT_ID}> dc a ${ids.join(" ")}`;
   await channel.send(cmd);
   log("DAYCARE", `Sent: ${cmd}`);
 
-  // Open a window for auto-clicking Poketwo confirmation buttons.
-  // Each Pokémon added gets its own confirm button → pairsToAdd × 2 buttons.
-  daycare.confirmDeadline = Date.now() + DAYCARE_CONFIRM_WINDOW_MS;
-  log("DAYCARE", `Waiting up to ${DAYCARE_CONFIRM_WINDOW_MS / 1000}s for ${pairsToAdd * 2} confirm button(s)`);
+  // Arm confirmation counter — each Pokémon gets its own Yes button (2 per pair)
+  daycare.confirmExpected = pairs * 2;
+  daycare.confirmCount    = 0;
+  daycare.confirmChannel  = channel;
+
+  // Safety net: resume after timeout even if some buttons weren't clicked
+  daycare.confirmTimer = setTimeout(
+    () => finishDaycareAdd("safety timeout"),
+    DAYCARE_CONFIRM_TIMEOUT_MS,
+  );
+  log("DAYCARE", `Waiting for ${daycare.confirmExpected} confirm button(s) (${DAYCARE_CONFIRM_TIMEOUT_MS / 1000}s timeout)`);
 }
 
 /**
- * Click the "Yes" button on a Poketwo daycare confirmation message.
+ * Fires after the egg collection window closes (debounced).
+ */
+async function fireDaycareAdd() {
+  const eggs    = Math.min(daycare.eggCount, 2);
+  const channel = daycare.eggChannel;
+
+  daycare.eggCount   = 0;
+  daycare.eggTimer   = null;
+  daycare.eggChannel = null;
+
+  if (!channel) { log("DAYCARE", "No channel for egg event — skipping"); return; }
+
+  await executeDaycareAdd(eggs, channel);
+}
+
+/**
+ * Click the plain "Yes" button on a Poketwo daycare confirmation.
  * Poketwo shows: [Yes] [Yes (buy XP blocker)] [No]
- * We want exactly the plain "Yes" button.
  */
 async function clickDaycareConfirm(message) {
   try {
-    // Find the plain "Yes" button — prefer exact label match, fall back to first enabled button
     let target = null;
+
+    // Prefer exact "yes" label
+    outer:
     for (const row of message.components) {
       for (const comp of row.components) {
         if (comp.type !== "BUTTON" || comp.disabled) continue;
-        const label = (comp.label || "").trim().toLowerCase();
-        if (label === "yes") { target = comp; break; }
+        if ((comp.label || "").trim().toLowerCase() === "yes") { target = comp; break outer; }
       }
-      if (target) break;
     }
     // Fallback: first non-disabled button
     if (!target) {
+      outer2:
       for (const row of message.components) {
-        target = row.components?.find(c => c.type === "BUTTON" && !c.disabled);
-        if (target) break;
+        for (const comp of row.components) {
+          if (comp.type === "BUTTON" && !comp.disabled) { target = comp; break outer2; }
+        }
       }
     }
 
-    if (!target?.customId) {
-      log("DAYCARE", "No clickable button found on confirmation message");
-      return;
-    }
+    if (!target?.customId) { log("DAYCARE", "No clickable button found"); return; }
 
     await sleep(randomInt(600, 1400));
     await message.clickButton(target.customId);
-    log("DAYCARE", `Clicked "${target.label}" (${target.customId}) in #${message.channel.name}`);
+    log("DAYCARE", `Clicked "${target.label}" in #${message.channel.name}`);
+
+    daycare.confirmCount++;
+    log("DAYCARE", `Confirmations: ${daycare.confirmCount} / ${daycare.confirmExpected}`);
+
+    // All expected confirms done → send inc r all -y immediately
+    if (daycare.confirmCount >= daycare.confirmExpected && daycare.confirmExpected > 0) {
+      await finishDaycareAdd("all confirms clicked");
+    }
   } catch (err) {
     log("DAYCARE", `Failed to click confirm button: ${err.message}`);
   }
 }
 
-// ─── Queue processor ─────────────────────────────────────────────────────────
+// ─── Spawn queue processor ────────────────────────────────────────────────────
 
 async function processQueue() {
   if (isProcessing || catchQueue.length === 0) return;
   isProcessing = true;
-
   let firstInBatch = true;
 
   while (catchQueue.length > 0) {
     const { channel, pokemonName, channelId } = catchQueue.shift();
-
     log("CATCH", `Processing: ${pokemonName} in #${channel.name} (${catchQueue.length} remaining)`);
 
-    // First catch gets full human reaction delay; subsequent catches just need
-    // a short tab-switch jitter since the inter-catch delay already ran.
-    if (firstInBatch) {
-      await randomDelay(MIN_CATCH_DELAY_MS, MAX_CATCH_DELAY_MS);
-      firstInBatch = false;
-    } else {
-      await randomDelay(400, 1200);
-    }
+    if (firstInBatch) { await randomDelay(MIN_CATCH_DELAY_MS, MAX_CATCH_DELAY_MS); firstInBatch = false; }
+    else              { await randomDelay(400, 1200); }
 
     try {
       await channel.sendTyping();
       await sleep(randomInt(400, 900));
-
       const catchName = resolveCatchName(pokemonName);
       const sentMsg   = await channel.send(`<@${POKETWO_BOT_ID}> c ${catchName}`);
       log("CAUGHT", `${pokemonName} → ${catchName} in #${channel.name}`);
 
-      // Store sent message + original name for wrong-name fallback.
-      // Only needed when we used an alias (if no alias, English name was already sent).
       if (catchName.toLowerCase() !== pokemonName.toLowerCase()) {
         const prev = recentCatches.get(channelId);
         if (prev) clearTimeout(prev.timer);
         const timer = setTimeout(() => recentCatches.delete(channelId), WRONG_NAME_WINDOW_MS);
         recentCatches.set(channelId, { originalName: pokemonName, sentMsg, timer });
-        log("TRACK", `Tracking wrong-name fallback for ${pokemonName} → ${catchName}`);
       }
     } catch (err) {
       log("ERROR", `Failed to catch ${pokemonName}: ${err.message}`);
     }
 
-    // Lock channel so we don't re-queue the same spawn
     lockedChannels.add(channelId);
-    setTimeout(() => {
-      lockedChannels.delete(channelId);
-      log("UNLOCK", `Channel ${channelId} unlocked`);
-    }, CHANNEL_LOCK_DURATION_MS);
+    setTimeout(() => { lockedChannels.delete(channelId); log("UNLOCK", `${channelId} unlocked`); }, CHANNEL_LOCK_DURATION_MS);
 
     if (catchQueue.length > 0) {
-      log("QUEUE", `${catchQueue.length} pokemon waiting — pausing before next catch`);
+      log("QUEUE", `${catchQueue.length} waiting — pausing`);
       await randomDelay(MIN_INTER_CATCH_DELAY_MS, MAX_INTER_CATCH_DELAY_MS);
     }
   }
-
   isProcessing = false;
 }
 
-// ─── Pokemon name extractor ───────────────────────────────────────────────────
+// ─── Detectors ────────────────────────────────────────────────────────────────
 
 function extractPokemonName(message) {
-  const sources = [message.content || ""];
-  for (const embed of message.embeds) {
-    if (embed.title)       sources.push(embed.title);
-    if (embed.description) sources.push(embed.description);
-  }
+  const sources = [message.content || "", ...message.embeds.flatMap(e => [e.title || "", e.description || ""])];
   for (const text of sources) {
-    const match = text.match(/\*\*([A-Za-z][A-Za-z\s'.\u2019-]{0,30})\*\*/);
-    if (match) {
-      const name      = match[1].trim();
-      const wordCount = name.split(/\s+/).length;
-      if (wordCount >= 1 && wordCount <= 4 && /^[A-Za-z][A-Za-z\s'.\u2019-]+$/.test(name)) {
-        return name.toLowerCase();
-      }
+    const m = text.match(/\*\*([A-Za-z][A-Za-z\s'.\u2019-]{0,30})\*\*/);
+    if (m) {
+      const name = m[1].trim();
+      if (name.split(/\s+/).length <= 4 && /^[A-Za-z][A-Za-z\s'.\u2019-]+$/.test(name)) return name.toLowerCase();
     }
   }
   return null;
 }
 
-// ─── Poketwo detectors ────────────────────────────────────────────────────────
-
 function isVerificationMessage(message) {
   const content   = (message.content || "").toLowerCase();
   const hasLink   = /https?:\/\/\S+/.test(message.content || "");
-  const embedText = message.embeds
-    .map((e) => [e.title || "", e.description || ""].join(" "))
-    .join(" ")
-    .toLowerCase();
-  const verifyKeywords = ["verify", "captcha", "are you a bot", "human verification", "anti-bot"];
-  const matchesKeyword =
-    verifyKeywords.some((kw) => content.includes(kw)) ||
-    verifyKeywords.some((kw) => embedText.includes(kw));
-  return hasLink && matchesKeyword;
+  const embedText = message.embeds.map(e => `${e.title || ""} ${e.description || ""}`).join(" ").toLowerCase();
+  const kws       = ["verify", "captcha", "are you a bot", "human verification", "anti-bot"];
+  return hasLink && (kws.some(k => content.includes(k)) || kws.some(k => embedText.includes(k)));
 }
 
 function isWrongNameMessage(content) {
-  const lower = content.toLowerCase();
-  return (
-    lower.includes("that is the wrong") ||
-    lower.includes("that's the wrong")  ||
-    lower.includes("wrong pokémon")     ||
-    lower.includes("wrong pokemon")     ||
-    lower.includes("incorrect pokémon") ||
-    lower.includes("incorrect pokemon")
-  );
+  const l = content.toLowerCase();
+  return l.includes("that is the wrong") || l.includes("that's the wrong") ||
+         l.includes("wrong pokémon") || l.includes("wrong pokemon") ||
+         l.includes("incorrect pokémon") || l.includes("incorrect pokemon");
 }
 
-// ─── Client setup ────────────────────────────────────────────────────────────
+// ─── Shared command handler ───────────────────────────────────────────────────
+
+/**
+ * Handle management commands from either server.
+ * Returns true if the message was a command and should not be processed further.
+ */
+async function handleCommand(rawContent) {
+  if (rawContent.startsWith("!male ") || rawContent === "!male") {
+    const ids = rawContent.replace(/^!male\s*/, "").trim().split(/\s+/).filter(s => /^\d+$/.test(s));
+    daycare.maleIds = ids;
+    log("DAYCARE", `Male queue set (${ids.length}): ${ids.join(", ") || "(empty)"}`);
+    return true;
+  }
+  if (rawContent.startsWith("!female ") || rawContent === "!female") {
+    const ids = rawContent.replace(/^!female\s*/, "").trim().split(/\s+/).filter(s => /^\d+$/.test(s));
+    daycare.femaleIds = ids;
+    log("DAYCARE", `Female queue set (${ids.length}): ${ids.join(", ") || "(empty)"}`);
+    return true;
+  }
+  if (rawContent === "!clearid") {
+    const m = daycare.maleIds.length, f = daycare.femaleIds.length;
+    daycare.maleIds = []; daycare.femaleIds = [];
+    log("DAYCARE", `Cleared ${m} male + ${f} female IDs`);
+    return true;
+  }
+  if (rawContent === "!queue") {
+    const m  = daycare.maleIds.length   ? daycare.maleIds.slice(0, 4).join(", ")   : "(empty)";
+    const f  = daycare.femaleIds.length ? daycare.femaleIds.slice(0, 4).join(", ") : "(empty)";
+    const mT = daycare.maleIds.length, fT = daycare.femaleIds.length;
+    log("DAYCARE", `Queue — Male (${mT} total): ${m}${mT > 4 ? " ..." : ""}`);
+    log("DAYCARE", `Queue — Female (${fT} total): ${f}${fT > 4 ? " ..." : ""}`);
+    const pairs = Math.min(mT, fT);
+    log("DAYCARE", `${pairs} pair(s) available`);
+    return true;
+  }
+  if (rawContent.startsWith("!add ")) {
+    const n = parseInt(rawContent.replace("!add ", "").trim(), 10);
+    if (n !== 1 && n !== 2) { log("DAYCARE", `!add: use !add 1 or !add 2`); return true; }
+    const ch = daycare.activeChannel;
+    if (!ch) { log("DAYCARE", `!add: no active channel known yet — wait for a spawn or egg first`); return true; }
+    log("DAYCARE", `Manual add triggered: ${n} pair(s)`);
+    executeDaycareAdd(n, ch).catch(err => log("ERROR", `!add failed: ${err.message}`));
+    return true;
+  }
+  return false;
+}
+
+// ─── Client ───────────────────────────────────────────────────────────────────
 
 const client = new Client({ checkUpdate: false });
 
 client.on("ready", () => {
   log("READY", `Logged in as ${client.user.tag}`);
-  log("READY", `Target server : ${TARGET_SERVER_ID}`);
-  log("READY", `Category filter: ${CATEGORY_ID || "⚠️  NOT SET"}`);
-  if (!CATEGORY_ID) {
-    console.warn("\n⚠️  WARNING: CATEGORY_ID is not set. Bot will NOT catch until you set it.\n");
-  }
-  log("READY", "Daycare queues empty — use !male / !female to set IDs");
+  log("READY", `Spawn server  : ${TARGET_SERVER_ID}`);
+  log("READY", `Command server: ${COMMAND_SERVER_ID}`);
+  log("READY", `Category      : ${CATEGORY_ID || "⚠️  NOT SET"}`);
+  if (!CATEGORY_ID) console.warn("\n⚠️  CATEGORY_ID not set — bot will not catch.\n");
 });
 
 client.on("messageCreate", async (message) => {
   try {
-    // ── Server gate ──────────────────────────────────────────────────────────
-    if (!message.guild || message.guild.id !== TARGET_SERVER_ID) return;
+    if (!message.guild) return;
+    const guildId    = message.guild.id;
+    const isTarget   = guildId === TARGET_SERVER_ID;
+    const isCommand  = guildId === COMMAND_SERVER_ID;
+    if (!isTarget && !isCommand) return;
 
     const rawContent = message.content || "";
 
-    // ── Daycare !male / !female commands (from any user, any channel) ─────────
-    if (rawContent.startsWith("!male ") || rawContent === "!male") {
-      const ids = rawContent.replace(/^!male\s*/, "").trim().split(/\s+/).filter(s => /^\d+$/.test(s));
-      daycare.maleIds = ids;
-      log("DAYCARE", `Male queue set: [${ids.join(", ")}] (${ids.length} IDs)`);
-      return;
-    }
-    if (rawContent.startsWith("!female ") || rawContent === "!female") {
-      const ids = rawContent.replace(/^!female\s*/, "").trim().split(/\s+/).filter(s => /^\d+$/.test(s));
-      daycare.femaleIds = ids;
-      log("DAYCARE", `Female queue set: [${ids.join(", ")}] (${ids.length} IDs)`);
-      return;
-    }
-    if (rawContent === "!clearid") {
-      const mCount = daycare.maleIds.length;
-      const fCount = daycare.femaleIds.length;
-      daycare.maleIds   = [];
-      daycare.femaleIds = [];
-      log("DAYCARE", `All IDs cleared (removed ${mCount} male, ${fCount} female)`);
+    // ── Management commands — both servers ────────────────────────────────────
+    if (await handleCommand(rawContent)) return;
+
+    // ── Resume trigger — both servers ─────────────────────────────────────────
+    if (rawContent.includes(`<@${POKETWO_BOT_ID}> inc r all -y`)) {
+      if (isPaused) { isPaused = false; log("RESUME", "Bot resumed"); }
       return;
     }
 
-    // ── Resume command — works from any channel in the server ─────────────────
-    if (rawContent.includes(`<@${POKETWO_BOT_ID}> inc r all -y`)) {
-      if (isPaused) {
-        isPaused = false;
-        log("RESUME", "Bot resumed — catching is active again");
-      }
-      return;
-    }
+    // ── Everything below: target server only ──────────────────────────────────
+    if (!isTarget) return;
 
     // ── Category gate ────────────────────────────────────────────────────────
     if (CATEGORY_ID && message.channel.parentId !== CATEGORY_ID) return;
 
-    // ── Poketwo message handlers ─────────────────────────────────────────────
-    if (message.author.id === POKETWO_BOT_ID) {
-      const content = rawContent;
-      const lower   = content.toLowerCase();
+    // Track the most recently active category channel (used by !add)
+    daycare.activeChannel = message.channel;
 
-      // 1. Daycare confirmation button — click it if within the confirm window
-      if (isDaycareConfirmation(message) && Date.now() < daycare.confirmDeadline) {
+    // ── Poketwo messages ─────────────────────────────────────────────────────
+    if (message.author.id === POKETWO_BOT_ID) {
+      const lower = rawContent.toLowerCase();
+
+      // 1. Daycare confirmation button
+      if (isDaycareConfirmation(message) && daycare.confirmExpected > 0) {
         await clickDaycareConfirm(message);
-        // Check if this was the last confirmation — if deadline is near expiry
-        // after the last click, send inc r all -y to resume
-        const remaining = daycare.confirmDeadline - Date.now();
-        if (remaining < DAYCARE_CONFIRM_WINDOW_MS - 1000) {
-          // At least one click has happened; schedule resume after a short grace period
-          // so any remaining buttons are still caught
-          setTimeout(async () => {
-            if (Date.now() >= daycare.confirmDeadline) {
-              // Deadline passed — resume now
-              await message.channel.send(`<@${POKETWO_BOT_ID}> inc r all -y`);
-              log("DAYCARE", "All confirmations done — sent inc r all -y");
-            }
-          }, DAYCARE_CONFIRM_WINDOW_MS - remaining + 1500);
-        }
         return;
       }
 
-      // 2. Egg produced — start collection window
+      // 2. Egg produced
       if (isEggProducedMessage(lower)) {
         daycare.eggCount++;
-        log("DAYCARE", `Egg produced detected (count=${daycare.eggCount}) in #${message.channel.name}`);
-
-        // Record channel (use first detection channel)
+        log("DAYCARE", `Egg produced detected (×${daycare.eggCount}) in #${message.channel.name}`);
         if (!daycare.eggChannel) daycare.eggChannel = message.channel;
-
-        // Start / reset the collection debounce timer
         if (daycare.eggTimer) clearTimeout(daycare.eggTimer);
         daycare.eggTimer = setTimeout(fireDaycareAdd, EGG_COLLECT_WINDOW_MS);
         return;
       }
 
-      // 3. Verification — send once, then pause all catching until resume cmd
+      // 3. Verification — pause once
       if (isVerificationMessage(message)) {
         if (!isPaused) {
-          log("VERIFY", "Verification detected — sending inc p all -y and pausing bot");
+          log("VERIFY", "Verification — sending inc p all -y and pausing");
           await sleep(randomInt(1000, 3000));
           await message.channel.send(`<@${POKETWO_BOT_ID}> inc p all -y`);
           isPaused = true;
-          log("PAUSED", `Bot paused. Send '<@${POKETWO_BOT_ID}> inc r all -y' to resume.`);
+          log("PAUSED", `Paused. Send '<@${POKETWO_BOT_ID}> inc r all -y' to resume.`);
         } else {
-          log("VERIFY", "Verification detected but bot is already paused — ignoring");
+          log("VERIFY", "Already paused — ignoring");
         }
         return;
       }
 
-      // 4. Wrong pokemon name — edit catch message to use original English name
+      // 4. Wrong Pokémon name — edit catch message to original English name
       if (isWrongNameMessage(lower)) {
-        const channelId = message.channel.id;
-        const tracked   = recentCatches.get(channelId);
+        const tracked = recentCatches.get(message.channel.id);
         if (tracked) {
           const { originalName, sentMsg, timer } = tracked;
           clearTimeout(timer);
-          recentCatches.delete(channelId);
+          recentCatches.delete(message.channel.id);
           log("WRONG", `Wrong name in #${message.channel.name} — editing to: ${originalName}`);
           await sleep(randomInt(600, 1500));
           await sentMsg.edit(`<@${POKETWO_BOT_ID}> c ${originalName}`);
-          log("RETRY", `Edited catch message to: ${originalName}`);
+          log("RETRY", `Edited to: ${originalName}`);
         } else {
-          log("WRONG", `Wrong name in #${message.channel.name} but no tracked catch`);
+          log("WRONG", `Wrong name in #${message.channel.name} — no tracked catch to retry`);
         }
         return;
       }
@@ -456,59 +435,33 @@ client.on("messageCreate", async (message) => {
       return;
     }
 
-    // ── Spawn detection (only from bots, not self) ───────────────────────────
+    // ── Spawn detection (other bots only) ─────────────────────────────────────
     if (!message.author.bot) return;
-
-    // Skip all catches while paused
-    if (isPaused) {
-      log("PAUSED", `Spawn ignored (bot paused) in #${message.channel.name}`);
-      return;
-    }
+    if (isPaused) { log("PAUSED", `Spawn ignored in #${message.channel.name}`); return; }
 
     const pokemonName = extractPokemonName(message);
     if (!pokemonName) return;
-
-    if (IGNORE_POKEMON.has(pokemonName.toLowerCase())) {
-      log("IGNORE", `Skipping ignored pokemon: ${pokemonName}`);
-      return;
-    }
+    if (IGNORE_POKEMON.has(pokemonName)) { log("IGNORE", `Skipping: ${pokemonName}`); return; }
 
     const channelId = message.channel.id;
-
-    if (lockedChannels.has(channelId)) {
-      log("SKIP", `Channel ${channelId} locked — ignoring ${pokemonName}`);
-      return;
-    }
-
-    const alreadyQueued = catchQueue.some((item) => item.channelId === channelId);
-    if (alreadyQueued) {
-      log("SKIP", `Channel ${channelId} already queued — ignoring duplicate ${pokemonName}`);
-      return;
-    }
+    if (lockedChannels.has(channelId)) { log("SKIP", `Locked — ignoring ${pokemonName}`); return; }
+    if (catchQueue.some(i => i.channelId === channelId)) { log("SKIP", `Already queued — ignoring ${pokemonName}`); return; }
 
     lockedChannels.add(channelId);
     catchQueue.push({ channel: message.channel, pokemonName, channelId });
-    log("QUEUE", `Queued: ${pokemonName} from #${message.channel.name} (queue size: ${catchQueue.length})`);
-
+    log("QUEUE", `Queued: ${pokemonName} from #${message.channel.name} (size: ${catchQueue.length})`);
     processQueue();
+
   } catch (err) {
-    log("ERROR", `Unhandled error in messageCreate: ${err.message}`);
+    log("ERROR", `messageCreate: ${err.message}`);
   }
 });
 
-client.on("error", (err) => {
-  log("ERROR", `Client error: ${err.message}`);
-});
+client.on("error", err => log("ERROR", `Client: ${err.message}`));
 
 // ─── Login ────────────────────────────────────────────────────────────────────
 
-if (!TOKEN) {
-  console.error("[FATAL] DISCORD_TOKEN environment variable is not set. Exiting.");
-  process.exit(1);
-}
+if (!TOKEN) { console.error("[FATAL] DISCORD_TOKEN not set"); process.exit(1); }
 
-log("START", "Connecting to Discord...");
-client.login(TOKEN).catch((err) => {
-  console.error(`[FATAL] Login failed: ${err.message}`);
-  process.exit(1);
-});
+log("START", "Connecting...");
+client.login(TOKEN).catch(err => { console.error(`[FATAL] Login failed: ${err.message}`); process.exit(1); });
