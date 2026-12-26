@@ -101360,6 +101360,7 @@ const TOKEN = process.env.DISCORD_TOKEN;
 
 const TARGET_SERVER_ID  = "1572560125783314532";
 const POKETWO_BOT_ID    = "716390085896962058";
+const NAMER_BOT_ID      = "1586405499853742183";
 
 const MIN_CATCH_DELAY_MS       = 1500;
 const MAX_CATCH_DELAY_MS       = 3500;
@@ -101511,6 +101512,7 @@ var client = new Client2({ checkUpdate: false });
 client.on("ready", () => {
   log("READY", `Logged in as ${client.user.tag}`);
   log("READY", `Target server: ${TARGET_SERVER_ID}`);
+  log("READY", `Namer bot    : ${NAMER_BOT_ID}`);
 });
 
 client.on("messageCreate", async (message) => {
@@ -101564,8 +101566,8 @@ client.on("messageCreate", async (message) => {
       return;
     }
 
-    // ── Spawn detection (other bots only) ─────────────────────────────────────
-    if (!message.author.bot) return;
+    // ── Spawn detection (namer bot only) ─────────────────────────────────────
+    if (message.author.id !== NAMER_BOT_ID) return;
     if (isPaused) { log("PAUSED", `Spawn ignored in #${message.channel.name}`); return; }
 
     const pokemonName = extractPokemonName(message);
