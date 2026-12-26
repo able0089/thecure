@@ -101505,14 +101505,51 @@ function isWrongNameMessage(content) {
          l.includes("incorrect pokémon") || l.includes("incorrect pokemon");
 }
 
+// ─── Diagnostics ──────────────────────────────────────────────────────────────
+
+function memMB() {
+  const m = process.memoryUsage();
+  return `rss=${(m.rss / 1024 / 1024).toFixed(1)}MB heap=${(m.heapUsed / 1024 / 1024).toFixed(1)}MB`;
+}
+
+process.on("SIGTERM", () => {
+  log("SIGNAL", `Received SIGTERM (host/platform requested stop) uptime=${process.uptime().toFixed(1)}s ${memMB()}`);
+  process.exit(0);
+});
+process.on("SIGINT", () => {
+  log("SIGNAL", `Received SIGINT uptime=${process.uptime().toFixed(1)}s ${memMB()}`);
+  process.exit(0);
+});
+process.on("beforeExit", (code) => {
+  log("LIFECYCLE", `beforeExit code=${code} uptime=${process.uptime().toFixed(1)}s ${memMB()}`);
+});
+process.on("exit", (code) => {
+  log("LIFECYCLE", `exit code=${code} uptime=${process.uptime().toFixed(1)}s ${memMB()}`);
+});
+process.on("uncaughtException", (err) => {
+  log("FATAL", `uncaughtException: ${err.stack || err.message}`);
+  process.exit(1);
+});
+process.on("unhandledRejection", (reason) => {
+  log("FATAL", `unhandledRejection: ${reason && reason.stack ? reason.stack : reason}`);
+});
+
 // ─── Client ───────────────────────────────────────────────────────────────────
 
 var client = new Client2({ checkUpdate: false });
 
+const heartbeat = setInterval(() => {
+  log("HEARTBEAT", `alive uptime=${process.uptime().toFixed(1)}s wsStatus=${client.ws?.status} ping=${client.ws?.ping}ms ${memMB()} queue=${catchQueue.length} paused=${isPaused}`);
+}, 10000);
+heartbeat.unref();
+
 client.on("ready", () => {
+  const guild = client.guilds.cache.get(TARGET_SERVER_ID);
   log("READY", `Logged in as ${client.user.tag}`);
   log("READY", `Target server: ${TARGET_SERVER_ID}`);
+  log("READY", `Guild status : ${guild ? `FOUND (${guild.name}, ${guild.channels.cache.size} channels)` : "NOT FOUND — check TARGET_SERVER_ID or account membership"}`);
   log("READY", `Namer bot    : ${NAMER_BOT_ID}`);
+  log("READY", `Runtime      : node=${process.version} pid=${process.pid} ${memMB()}`);
 });
 
 client.on("messageCreate", async (message) => {
@@ -101571,7 +101608,11 @@ client.on("messageCreate", async (message) => {
     if (isPaused) { log("PAUSED", `Spawn ignored in #${message.channel.name}`); return; }
 
     const pokemonName = extractPokemonName(message);
-    if (!pokemonName) return;
+    if (!pokemonName) {
+      const embeds = (message.embeds || []).map(e => ({ title: e.title, desc: (e.description || "").slice(0, 150) }));
+      log("NO_MATCH", `From namer bot in #${message.channel.name}: content=${JSON.stringify(rawContent.slice(0, 150))} embeds=${JSON.stringify(embeds)}`);
+      return;
+    }
 
     const channelId = message.channel.id;
     if (lockedChannels.has(channelId)) { log("SKIP", `Locked — ignoring ${pokemonName}`); return; }
@@ -101583,18 +101624,25 @@ client.on("messageCreate", async (message) => {
     processQueue();
 
   } catch (err) {
-    log("ERROR", `messageCreate: ${err.message}`);
+    log("ERROR", `messageCreate: ${err.stack || err.message}`);
   }
 });
 
-client.on("error", err => log("ERROR", `Client: ${err.message}`));
+client.on("error", err => log("ERROR", `Client: ${err.stack || err.message}`));
+client.on("warn", info => log("WARN", `Client: ${info}`));
+client.on("invalidated", () => log("DISCONNECT", "Client session invalidated"));
+client.on("shardDisconnect", (event, id) => {
+  log("DISCONNECT", `Shard ${id} disconnected code=${event?.code} reason=${event?.reason || "none"}`);
+});
+client.on("shardReconnecting", (id) => log("RECONNECT", `Shard ${id} reconnecting`));
+client.on("shardError", (err, id) => log("ERROR", `Shard ${id}: ${err.stack || err.message}`));
 
 // ─── Login ────────────────────────────────────────────────────────────────────
 
 if (!TOKEN) { console.error("[FATAL] DISCORD_TOKEN not set"); process.exit(1); }
 
-log("START", "Connecting...");
-client.login(TOKEN).catch(err => { console.error(`[FATAL] Login failed: ${err.message}`); process.exit(1); });
+log("START", `Connecting... (node=${process.version} pid=${process.pid} ${memMB()})`);
+client.login(TOKEN).catch(err => { console.error(`[FATAL] Login failed: ${err.stack || err.message}`); process.exit(1); });
 /*! Bundled license information:
 
 tough-cookie/dist/index.cjs:
