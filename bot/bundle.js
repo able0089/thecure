@@ -101341,74 +101341,187 @@ var require_aliases = __commonJS({
 });
 
 // index.js
-/**
- * Pokétwo Self-Bot Catcher
- * Railway-friendly | Queue-based catching
- *
- * Required env vars:
- *   DISCORD_TOKEN  — your Discord account token
- *
- * Target server  : 1572560125783314532  (all channels — spawn catching + resume trigger)
- */
-
 var { Client: Client2 } = require_src5();
 var { resolveCatchName } = require_aliases();
-
-// ─── Config ──────────────────────────────────────────────────────────────────
-
-const TOKEN = process.env.DISCORD_TOKEN;
-
-const TARGET_SERVER_ID  = "1572560125783314532";
-const POKETWO_BOT_ID    = "716390085896962058";
-const NAMER_BOT_ID      = "1586405499853742183";
-
-const MIN_CATCH_DELAY_MS       = 1500;
-const MAX_CATCH_DELAY_MS       = 3500;
-const MIN_INTER_CATCH_DELAY_MS = 800;
-const MAX_INTER_CATCH_DELAY_MS = 1800;
-const CHANNEL_LOCK_DURATION_MS = 8000;
-const WRONG_NAME_WINDOW_MS     = 25000;
-
-// ─── State ────────────────────────────────────────────────────────────────────
-
-const catchQueue     = [];
-const lockedChannels = new Set();
-const recentCatches  = new Map(); // channelId → { originalName, sentMsg, timer }
-
-let isPaused     = false;
-let isProcessing = false;
-
-// ─── Helpers ─────────────────────────────────────────────────────────────────
-
-function sleep(ms)          { return new Promise(r => setTimeout(r, ms)); }
-function randomInt(min, max){ return Math.floor(Math.random() * (max - min + 1)) + min; }
-function randomDelay(a, b)  { return sleep(randomInt(a, b)); }
-
-function log(tag, msg) {
-  console.log(`[${new Date().toISOString()}] [${tag}] ${msg}`);
+var TOKEN = process.env.DISCORD_TOKEN;
+var CATEGORY_ID = process.env.CATEGORY_ID;
+var TARGET_SERVER_ID = "1437578148236754947";
+var COMMAND_SERVER_ID = "1396908311022145546";
+var POKETWO_BOT_ID = "716390085896962058";
+var MIN_CATCH_DELAY_MS = 1500;
+var MAX_CATCH_DELAY_MS = 3500;
+var MIN_INTER_CATCH_DELAY_MS = 800;
+var MAX_INTER_CATCH_DELAY_MS = 1800;
+var CHANNEL_LOCK_DURATION_MS = 8e3;
+var WRONG_NAME_WINDOW_MS = 25e3;
+var EGG_COLLECT_WINDOW_MS = 2500;
+var DAYCARE_CONFIRM_TIMEOUT_MS = 2e4;
+var IGNORE_POKEMON = /* @__PURE__ */ new Set(["absol"]);
+var catchQueue = [];
+var lockedChannels = /* @__PURE__ */ new Set();
+var recentCatches = /* @__PURE__ */ new Map();
+var isPaused = false;
+var isProcessing = false;
+var daycare = {
+  maleIds: [],
+  femaleIds: [],
+  // Egg collection window
+  eggCount: 0,
+  eggTimer: null,
+  eggChannel: null,
+  // channel where egg(s) were detected → used for dc a commands
+  // Most recently seen category channel (fallback for !add from command server)
+  activeChannel: null,
+  // Confirmation tracking — count clicks, send inc r all -y when done
+  confirmExpected: 0,
+  // how many Yes buttons we expect (pairsAdded × 2)
+  confirmCount: 0,
+  // how many Yes buttons we have clicked so far
+  confirmChannel: null,
+  // channel to send inc r all -y when done
+  confirmTimer: null
+  // safety-net timeout
+};
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
 }
-
-// ─── Spawn queue processor ────────────────────────────────────────────────────
-
+function randomInt(min, max) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+function randomDelay(a, b) {
+  return sleep(randomInt(a, b));
+}
+function log(tag, msg) {
+  console.log(`[${(/* @__PURE__ */ new Date()).toISOString()}] [${tag}] ${msg}`);
+}
+function isEggProducedMessage(content) {
+  const l = content.toLowerCase();
+  return l.includes("egg") && l.includes("produced") || l.includes("egg") && l.includes("laid");
+}
+function isDaycareConfirmation(message) {
+  if (!message.components?.length) return false;
+  const l = (message.content || "").toLowerCase();
+  return l.includes("daycare") || l.includes("add your") || l.includes("do you want");
+}
+async function finishDaycareAdd(reason) {
+  if (!daycare.confirmChannel) return;
+  if (daycare.confirmTimer) {
+    clearTimeout(daycare.confirmTimer);
+    daycare.confirmTimer = null;
+  }
+  const ch = daycare.confirmChannel;
+  daycare.confirmExpected = 0;
+  daycare.confirmCount = 0;
+  daycare.confirmChannel = null;
+  await sleep(randomInt(800, 1500));
+  await ch.send(`<@${POKETWO_BOT_ID}> inc r all -y`);
+  log("DAYCARE", `Incense resumed (${reason})`);
+}
+async function executeDaycareAdd(pairsCount, channel) {
+  if (daycare.maleIds.length === 0 || daycare.femaleIds.length === 0) {
+    log("DAYCARE", `Cannot add ${pairsCount} pair(s) \u2014 ID queue empty. Use !male / !female first.`);
+    return;
+  }
+  const ids = [];
+  let pairs = 0;
+  for (let i = 0; i < pairsCount; i++) {
+    if (!daycare.maleIds.length || !daycare.femaleIds.length) break;
+    ids.push(daycare.maleIds.shift(), daycare.femaleIds.shift());
+    pairs++;
+  }
+  if (pairs === 0) {
+    log("DAYCARE", "Not enough IDs for any pair");
+    return;
+  }
+  log("DAYCARE", `Adding ${pairs} pair(s): [${ids.join(" ")}] \u2014 ${daycare.maleIds.length} male / ${daycare.femaleIds.length} female remaining`);
+  isPaused = true;
+  await sleep(randomInt(800, 1500));
+  await channel.send(`<@${POKETWO_BOT_ID}> inc p all -y`);
+  log("DAYCARE", "Incense paused");
+  await sleep(2e3);
+  const cmd = `<@${POKETWO_BOT_ID}> dc a ${ids.join(" ")}`;
+  await channel.send(cmd);
+  log("DAYCARE", `Sent: ${cmd}`);
+  daycare.confirmExpected = pairs * 2;
+  daycare.confirmCount = 0;
+  daycare.confirmChannel = channel;
+  daycare.confirmTimer = setTimeout(
+    () => finishDaycareAdd("safety timeout"),
+    DAYCARE_CONFIRM_TIMEOUT_MS
+  );
+  log("DAYCARE", `Waiting for ${daycare.confirmExpected} confirm button(s) (${DAYCARE_CONFIRM_TIMEOUT_MS / 1e3}s timeout)`);
+}
+async function fireDaycareAdd() {
+  const eggs = Math.min(daycare.eggCount, 2);
+  const channel = daycare.eggChannel;
+  daycare.eggCount = 0;
+  daycare.eggTimer = null;
+  daycare.eggChannel = null;
+  if (!channel) {
+    log("DAYCARE", "No channel for egg event \u2014 skipping");
+    return;
+  }
+  await executeDaycareAdd(eggs, channel);
+}
+async function clickDaycareConfirm(message) {
+  try {
+    let target = null;
+    outer:
+      for (const row of message.components) {
+        for (const comp of row.components) {
+          if (comp.type !== "BUTTON" || comp.disabled) continue;
+          if ((comp.label || "").trim().toLowerCase() === "yes") {
+            target = comp;
+            break outer;
+          }
+        }
+      }
+    if (!target) {
+      outer2:
+        for (const row of message.components) {
+          for (const comp of row.components) {
+            if (comp.type === "BUTTON" && !comp.disabled) {
+              target = comp;
+              break outer2;
+            }
+          }
+        }
+    }
+    if (!target?.customId) {
+      log("DAYCARE", "No clickable button found");
+      return;
+    }
+    await sleep(randomInt(600, 1400));
+    await message.clickButton(target.customId);
+    log("DAYCARE", `Clicked "${target.label}" in #${message.channel.name}`);
+    daycare.confirmCount++;
+    log("DAYCARE", `Confirmations: ${daycare.confirmCount} / ${daycare.confirmExpected}`);
+    if (daycare.confirmCount >= daycare.confirmExpected && daycare.confirmExpected > 0) {
+      await finishDaycareAdd("all confirms clicked");
+    }
+  } catch (err) {
+    log("DAYCARE", `Failed to click confirm button: ${err.message}`);
+  }
+}
 async function processQueue() {
   if (isProcessing || catchQueue.length === 0) return;
   isProcessing = true;
   let firstInBatch = true;
-
   while (catchQueue.length > 0) {
     const { channel, pokemonName, channelId } = catchQueue.shift();
     log("CATCH", `Processing: ${pokemonName} in #${channel.name} (${catchQueue.length} remaining)`);
-
-    if (firstInBatch) { await randomDelay(MIN_CATCH_DELAY_MS, MAX_CATCH_DELAY_MS); firstInBatch = false; }
-    else              { await randomDelay(400, 1200); }
-
+    if (firstInBatch) {
+      await randomDelay(MIN_CATCH_DELAY_MS, MAX_CATCH_DELAY_MS);
+      firstInBatch = false;
+    } else {
+      await randomDelay(400, 1200);
+    }
     try {
       await channel.sendTyping();
       await sleep(randomInt(400, 900));
       const catchName = resolveCatchName(pokemonName);
-      const sentMsg   = await channel.send(`<@${POKETWO_BOT_ID}> c ${catchName}`);
-      log("CAUGHT", `${pokemonName} → ${catchName} in #${channel.name}`);
-
+      const sentMsg = await channel.send(`<@${POKETWO_BOT_ID}> c ${catchName}`);
+      log("CAUGHT", `${pokemonName} \u2192 ${catchName} in #${channel.name}`);
       if (catchName.toLowerCase() !== pokemonName.toLowerCase()) {
         const prev = recentCatches.get(channelId);
         if (prev) clearTimeout(prev.timer);
@@ -101418,231 +101531,195 @@ async function processQueue() {
     } catch (err) {
       log("ERROR", `Failed to catch ${pokemonName}: ${err.message}`);
     }
-
     lockedChannels.add(channelId);
-    setTimeout(() => { lockedChannels.delete(channelId); log("UNLOCK", `${channelId} unlocked`); }, CHANNEL_LOCK_DURATION_MS);
-
+    setTimeout(() => {
+      lockedChannels.delete(channelId);
+      log("UNLOCK", `${channelId} unlocked`);
+    }, CHANNEL_LOCK_DURATION_MS);
     if (catchQueue.length > 0) {
-      log("QUEUE", `${catchQueue.length} waiting — pausing`);
+      log("QUEUE", `${catchQueue.length} waiting \u2014 pausing`);
       await randomDelay(MIN_INTER_CATCH_DELAY_MS, MAX_INTER_CATCH_DELAY_MS);
     }
   }
   isProcessing = false;
 }
-
-// ─── Detectors ────────────────────────────────────────────────────────────────
-
-const NAME_RE        = /^[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9\s'.\u2019♀♂:-]*$/;
-const PCT_SUFFIX_RE  = /\s*(?:[:\-\u2013\u2014(]\s*)?\d{1,3}(?:\.\d+)?\s*%\s*\)?$/;
-const LABEL_PREFIX_RE = /^(?:(?:name|possible\s+pok[eé]mon|pok[eé]mon|guess|prediction|predicted|result)\s*:\s*)/i;
-const IGNORED_LABELS = new Set([
-  "confidence", "accuracy", "chance", "probability", "certainty",
-  "match", "score", "iv", "name", "pokemon", "pokémon",
-  "possible", "guess", "prediction", "predicted", "result",
-]);
-
-function normalizeCandidate(text) {
-  const name = text
-    .replace(/[*_`~]+/g, "")
-    .replace(LABEL_PREFIX_RE, "")
-    .replace(PCT_SUFFIX_RE, "")
-    .replace(/[:\-\u2013\u2014]+$/, "")
-    .trim();
-  if (!name) return null;
-  if (name.split(/\s+/).length > 4) return null;
-  if (!NAME_RE.test(name)) return null;
-  if (IGNORED_LABELS.has(name.toLowerCase())) return null;
-  return name.toLowerCase();
-}
-
 function extractPokemonName(message) {
-  const sources = [
-    message.content || "",
-    ...message.embeds.flatMap(e => [e.title || "", e.description || ""]),
-  ];
-
-  // 1. Prefer lines with a confidence percentage (e.g. "Pikachu 99%", "**Pikachu**: 99.5%")
+  const sources = [message.content || "", ...message.embeds.flatMap((e) => [e.title || "", e.description || ""])];
   for (const text of sources) {
-    for (const line of text.split(/\r?\n/)) {
-      const cleaned = line.replace(/[*_`~]+/g, "").trim();
-      if (!cleaned || !PCT_SUFFIX_RE.test(cleaned)) continue;
-      const name = normalizeCandidate(cleaned);
-      if (name) return name;
+    const m = text.match(/\*\*([A-Za-z][A-Za-z\s'.\u2019-]{0,30})\*\*/);
+    if (m) {
+      const name = m[1].trim();
+      if (name.split(/\s+/).length <= 4 && /^[A-Za-z][A-Za-z\s'.\u2019-]+$/.test(name)) return name.toLowerCase();
     }
   }
-
-  // 2. Bold text (e.g. "**Pikachu**", "It's **Pikachu**!")
-  for (const text of sources) {
-    for (const m of text.matchAll(/\*\*([^*]+)\*\*/g)) {
-      const name = normalizeCandidate(m[1]);
-      if (name) return name;
-    }
-  }
-
-  // 3. Plain text lines without requiring bold (e.g. "Pikachu")
-  for (const text of sources) {
-    for (const line of text.split(/\r?\n/)) {
-      const name = normalizeCandidate(line);
-      if (name) return name;
-    }
-  }
-
   return null;
 }
-
 function isVerificationMessage(message) {
-  const content   = (message.content || "").toLowerCase();
-  const hasLink   = /https?:\/\/\S+/.test(message.content || "");
-  const embedText = message.embeds.map(e => `${e.title || ""} ${e.description || ""}`).join(" ").toLowerCase();
-  const kws       = ["verify", "captcha", "are you a bot", "human verification", "anti-bot"];
-  return hasLink && (kws.some(k => content.includes(k)) || kws.some(k => embedText.includes(k)));
+  const content = (message.content || "").toLowerCase();
+  const hasLink = /https?:\/\/\S+/.test(message.content || "");
+  const embedText = message.embeds.map((e) => `${e.title || ""} ${e.description || ""}`).join(" ").toLowerCase();
+  const kws = ["verify", "captcha", "are you a bot", "human verification", "anti-bot"];
+  return hasLink && (kws.some((k) => content.includes(k)) || kws.some((k) => embedText.includes(k)));
 }
-
 function isWrongNameMessage(content) {
   const l = content.toLowerCase();
-  return l.includes("that is the wrong") || l.includes("that's the wrong") ||
-         l.includes("wrong pokémon") || l.includes("wrong pokemon") ||
-         l.includes("incorrect pokémon") || l.includes("incorrect pokemon");
+  return l.includes("that is the wrong") || l.includes("that's the wrong") || l.includes("wrong pok\xE9mon") || l.includes("wrong pokemon") || l.includes("incorrect pok\xE9mon") || l.includes("incorrect pokemon");
 }
-
-// ─── Diagnostics ──────────────────────────────────────────────────────────────
-
-function memMB() {
-  const m = process.memoryUsage();
-  return `rss=${(m.rss / 1024 / 1024).toFixed(1)}MB heap=${(m.heapUsed / 1024 / 1024).toFixed(1)}MB`;
+async function handleCommand(rawContent) {
+  if (rawContent.startsWith("!male ") || rawContent === "!male") {
+    const ids = rawContent.replace(/^!male\s*/, "").trim().split(/\s+/).filter((s) => /^\d+$/.test(s));
+    daycare.maleIds = ids;
+    log("DAYCARE", `Male queue set (${ids.length}): ${ids.join(", ") || "(empty)"}`);
+    return true;
+  }
+  if (rawContent.startsWith("!female ") || rawContent === "!female") {
+    const ids = rawContent.replace(/^!female\s*/, "").trim().split(/\s+/).filter((s) => /^\d+$/.test(s));
+    daycare.femaleIds = ids;
+    log("DAYCARE", `Female queue set (${ids.length}): ${ids.join(", ") || "(empty)"}`);
+    return true;
+  }
+  if (rawContent === "!clearid") {
+    const m = daycare.maleIds.length, f = daycare.femaleIds.length;
+    daycare.maleIds = [];
+    daycare.femaleIds = [];
+    log("DAYCARE", `Cleared ${m} male + ${f} female IDs`);
+    return true;
+  }
+  if (rawContent === "!queue") {
+    const m = daycare.maleIds.length ? daycare.maleIds.slice(0, 4).join(", ") : "(empty)";
+    const f = daycare.femaleIds.length ? daycare.femaleIds.slice(0, 4).join(", ") : "(empty)";
+    const mT = daycare.maleIds.length, fT = daycare.femaleIds.length;
+    log("DAYCARE", `Queue \u2014 Male (${mT} total): ${m}${mT > 4 ? " ..." : ""}`);
+    log("DAYCARE", `Queue \u2014 Female (${fT} total): ${f}${fT > 4 ? " ..." : ""}`);
+    const pairs = Math.min(mT, fT);
+    log("DAYCARE", `${pairs} pair(s) available`);
+    return true;
+  }
+  if (rawContent.startsWith("!add ")) {
+    const n = parseInt(rawContent.replace("!add ", "").trim(), 10);
+    if (n !== 1 && n !== 2) {
+      log("DAYCARE", `!add: use !add 1 or !add 2`);
+      return true;
+    }
+    const ch = daycare.activeChannel;
+    if (!ch) {
+      log("DAYCARE", `!add: no active channel known yet \u2014 wait for a spawn or egg first`);
+      return true;
+    }
+    log("DAYCARE", `Manual add triggered: ${n} pair(s)`);
+    executeDaycareAdd(n, ch).catch((err) => log("ERROR", `!add failed: ${err.message}`));
+    return true;
+  }
+  return false;
 }
-
-process.on("SIGTERM", () => {
-  log("SIGNAL", `Received SIGTERM (host/platform requested stop) uptime=${process.uptime().toFixed(1)}s ${memMB()}`);
-  process.exit(0);
-});
-process.on("SIGINT", () => {
-  log("SIGNAL", `Received SIGINT uptime=${process.uptime().toFixed(1)}s ${memMB()}`);
-  process.exit(0);
-});
-process.on("beforeExit", (code) => {
-  log("LIFECYCLE", `beforeExit code=${code} uptime=${process.uptime().toFixed(1)}s ${memMB()}`);
-});
-process.on("exit", (code) => {
-  log("LIFECYCLE", `exit code=${code} uptime=${process.uptime().toFixed(1)}s ${memMB()}`);
-});
-process.on("uncaughtException", (err) => {
-  log("FATAL", `uncaughtException: ${err.stack || err.message}`);
-  process.exit(1);
-});
-process.on("unhandledRejection", (reason) => {
-  log("FATAL", `unhandledRejection: ${reason && reason.stack ? reason.stack : reason}`);
-});
-
-// ─── Client ───────────────────────────────────────────────────────────────────
-
 var client = new Client2({ checkUpdate: false });
-
-const heartbeat = setInterval(() => {
-  log("HEARTBEAT", `alive uptime=${process.uptime().toFixed(1)}s wsStatus=${client.ws?.status} ping=${client.ws?.ping}ms ${memMB()} queue=${catchQueue.length} paused=${isPaused}`);
-}, 10000);
-heartbeat.unref();
-
 client.on("ready", () => {
-  const guild = client.guilds.cache.get(TARGET_SERVER_ID);
   log("READY", `Logged in as ${client.user.tag}`);
-  log("READY", `Target server: ${TARGET_SERVER_ID}`);
-  log("READY", `Guild status : ${guild ? `FOUND (${guild.name}, ${guild.channels.cache.size} channels)` : "NOT FOUND — check TARGET_SERVER_ID or account membership"}`);
-  log("READY", `Namer bot    : ${NAMER_BOT_ID}`);
-  log("READY", `Runtime      : node=${process.version} pid=${process.pid} ${memMB()}`);
+  log("READY", `Spawn server  : ${TARGET_SERVER_ID}`);
+  log("READY", `Command server: ${COMMAND_SERVER_ID}`);
+  log("READY", `Category      : ${CATEGORY_ID || "\u26A0\uFE0F  NOT SET"}`);
+  if (!CATEGORY_ID) console.warn("\n\u26A0\uFE0F  CATEGORY_ID not set \u2014 bot will not catch.\n");
 });
-
 client.on("messageCreate", async (message) => {
   try {
     if (!message.guild) return;
-    if (message.guild.id !== TARGET_SERVER_ID) return;
-
+    const guildId = message.guild.id;
+    const isTarget = guildId === TARGET_SERVER_ID;
+    const isCommand = guildId === COMMAND_SERVER_ID;
+    if (!isTarget && !isCommand) return;
     const rawContent = message.content || "";
-
-    // ── Resume trigger ────────────────────────────────────────────────────────
+    if (await handleCommand(rawContent)) return;
     if (rawContent.includes(`<@${POKETWO_BOT_ID}> inc r all -y`)) {
-      if (isPaused) { isPaused = false; log("RESUME", "Bot resumed"); }
+      if (isPaused) {
+        isPaused = false;
+        log("RESUME", "Bot resumed");
+      }
       return;
     }
-
-    // ── Poketwo messages ─────────────────────────────────────────────────────
+    if (!isTarget) return;
+    if (CATEGORY_ID && message.channel.parentId !== CATEGORY_ID) return;
+    daycare.activeChannel = message.channel;
     if (message.author.id === POKETWO_BOT_ID) {
       const lower = rawContent.toLowerCase();
-
-      // 1. Verification — pause once
+      if (isDaycareConfirmation(message) && daycare.confirmExpected > 0) {
+        await clickDaycareConfirm(message);
+        return;
+      }
+      if (isEggProducedMessage(lower)) {
+        daycare.eggCount++;
+        log("DAYCARE", `Egg produced detected (\xD7${daycare.eggCount}) in #${message.channel.name}`);
+        if (!daycare.eggChannel) daycare.eggChannel = message.channel;
+        if (daycare.eggTimer) clearTimeout(daycare.eggTimer);
+        daycare.eggTimer = setTimeout(fireDaycareAdd, EGG_COLLECT_WINDOW_MS);
+        return;
+      }
       if (isVerificationMessage(message)) {
         if (!isPaused) {
-          log("VERIFY", "Verification — sending inc p all -y and pausing");
-          await sleep(randomInt(1000, 3000));
+          log("VERIFY", "Verification \u2014 sending inc p all -y and pausing");
+          await sleep(randomInt(1e3, 3e3));
           await message.channel.send(`<@${POKETWO_BOT_ID}> inc p all -y`);
           isPaused = true;
           log("PAUSED", `Paused. Send '<@${POKETWO_BOT_ID}> inc r all -y' to resume.`);
         } else {
-          log("VERIFY", "Already paused — ignoring");
+          log("VERIFY", "Already paused \u2014 ignoring");
         }
         return;
       }
-
-      // 2. Wrong Pokémon name — edit catch message to original English name
       if (isWrongNameMessage(lower)) {
         const tracked = recentCatches.get(message.channel.id);
         if (tracked) {
           const { originalName, sentMsg, timer } = tracked;
           clearTimeout(timer);
           recentCatches.delete(message.channel.id);
-          log("WRONG", `Wrong name in #${message.channel.name} — editing to: ${originalName}`);
+          log("WRONG", `Wrong name in #${message.channel.name} \u2014 editing to: ${originalName}`);
           await sleep(randomInt(600, 1500));
           await sentMsg.edit(`<@${POKETWO_BOT_ID}> c ${originalName}`);
           log("RETRY", `Edited to: ${originalName}`);
         } else {
-          log("WRONG", `Wrong name in #${message.channel.name} — no tracked catch to retry`);
+          log("WRONG", `Wrong name in #${message.channel.name} \u2014 no tracked catch to retry`);
         }
         return;
       }
-
       return;
     }
-
-    // ── Spawn detection (namer bot only) ─────────────────────────────────────
-    if (message.author.id !== NAMER_BOT_ID) return;
-    if (isPaused) { log("PAUSED", `Spawn ignored in #${message.channel.name}`); return; }
-
+    if (!message.author.bot) return;
+    if (isPaused) {
+      log("PAUSED", `Spawn ignored in #${message.channel.name}`);
+      return;
+    }
     const pokemonName = extractPokemonName(message);
-    if (!pokemonName) {
-      const embeds = (message.embeds || []).map(e => ({ title: e.title, desc: (e.description || "").slice(0, 150) }));
-      log("NO_MATCH", `From namer bot in #${message.channel.name}: content=${JSON.stringify(rawContent.slice(0, 150))} embeds=${JSON.stringify(embeds)}`);
+    if (!pokemonName) return;
+    if (IGNORE_POKEMON.has(pokemonName)) {
+      log("IGNORE", `Skipping: ${pokemonName}`);
       return;
     }
-
     const channelId = message.channel.id;
-    if (lockedChannels.has(channelId)) { log("SKIP", `Locked — ignoring ${pokemonName}`); return; }
-    if (catchQueue.some(i => i.channelId === channelId)) { log("SKIP", `Already queued — ignoring ${pokemonName}`); return; }
-
+    if (lockedChannels.has(channelId)) {
+      log("SKIP", `Locked \u2014 ignoring ${pokemonName}`);
+      return;
+    }
+    if (catchQueue.some((i) => i.channelId === channelId)) {
+      log("SKIP", `Already queued \u2014 ignoring ${pokemonName}`);
+      return;
+    }
     lockedChannels.add(channelId);
     catchQueue.push({ channel: message.channel, pokemonName, channelId });
     log("QUEUE", `Queued: ${pokemonName} from #${message.channel.name} (size: ${catchQueue.length})`);
     processQueue();
-
   } catch (err) {
-    log("ERROR", `messageCreate: ${err.stack || err.message}`);
+    log("ERROR", `messageCreate: ${err.message}`);
   }
 });
-
-client.on("error", err => log("ERROR", `Client: ${err.stack || err.message}`));
-client.on("warn", info => log("WARN", `Client: ${info}`));
-client.on("invalidated", () => log("DISCONNECT", "Client session invalidated"));
-client.on("shardDisconnect", (event, id) => {
-  log("DISCONNECT", `Shard ${id} disconnected code=${event?.code} reason=${event?.reason || "none"}`);
+client.on("error", (err) => log("ERROR", `Client: ${err.message}`));
+if (!TOKEN) {
+  console.error("[FATAL] DISCORD_TOKEN not set");
+  process.exit(1);
+}
+log("START", "Connecting...");
+client.login(TOKEN).catch((err) => {
+  console.error(`[FATAL] Login failed: ${err.message}`);
+  process.exit(1);
 });
-client.on("shardReconnecting", (id) => log("RECONNECT", `Shard ${id} reconnecting`));
-client.on("shardError", (err, id) => log("ERROR", `Shard ${id}: ${err.stack || err.message}`));
-
-// ─── Login ────────────────────────────────────────────────────────────────────
-
-if (!TOKEN) { console.error("[FATAL] DISCORD_TOKEN not set"); process.exit(1); }
-
-log("START", `Connecting... (node=${process.version} pid=${process.pid} ${memMB()})`);
-client.login(TOKEN).catch(err => { console.error(`[FATAL] Login failed: ${err.stack || err.message}`); process.exit(1); });
 /*! Bundled license information:
 
 tough-cookie/dist/index.cjs:
