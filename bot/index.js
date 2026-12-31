@@ -6,8 +6,8 @@
  *   DISCORD_TOKEN  — your Discord account token
  *   CATEGORY_ID    — the category ID to watch for spawns
  *
- * Target server  : 1437578148236754947  (spawn catching + daycare)
- * Command server : 1396908311022145546  (management commands only)
+ * Target server  : 15725601256833314532  (spawn catching + daycare)
+ * Command server : 15725601256833314532  (management commands only)
  *
  * Commands (work in BOTH servers):
  *   !male  <id1> <id2> ...  — set male   ID queue
@@ -26,8 +26,8 @@ const { resolveCatchName } = require("./aliases");
 const TOKEN       = process.env.DISCORD_TOKEN;
 const CATEGORY_ID = process.env.CATEGORY_ID;
 
-const TARGET_SERVER_ID  = "1437578148236754947";
-const COMMAND_SERVER_ID = "1396908311022145546";
+const TARGET_SERVER_ID  = "15725601256833314532";
+const COMMAND_SERVER_ID = "15725601256833314532";
 const POKETWO_BOT_ID    = "716390085896962058";
 
 const MIN_CATCH_DELAY_MS      = 1500;
@@ -40,7 +40,7 @@ const EGG_COLLECT_WINDOW_MS    = 2500;
 // Safety net: if not all confirms arrive in time, resume anyway
 const DAYCARE_CONFIRM_TIMEOUT_MS = 20000;
 
-const IGNORE_POKEMON = new Set(["absol"]);
+const IGNORE_POKEMON = new Set(["abol"]);
 
 // ─── State ────────────────────────────────────────────────────────────────────
 
